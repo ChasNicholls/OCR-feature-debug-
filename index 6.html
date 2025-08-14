@@ -1,0 +1,174 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Tile OCR Preprocessing (Fixed Preview)</title>
+<script src="https://cdn.jsdelivr.net/npm/tesseract.js@4.1.1/dist/tesseract.min.js"></script>
+<style>
+  body{font-family:system-ui,-apple-system,Segoe UI,Roboto,Helvetica,Arial,sans-serif;margin:20px}
+  .row{display:flex;gap:16px;flex-wrap:wrap}
+  figure{margin:0}
+  canvas, img{max-width:100%;height:auto;border:1px solid #ddd;background:#fafafa}
+  #log{white-space:pre-wrap;background:#111;color:#0f0;padding:8px;border-radius:6px;min-height:80px}
+  .hint{color:#555}
+</style>
+</head>
+<body>
+<h1>Tile OCR Preprocessing</h1>
+<p class="hint">Choose a screenshot. Left = original preview. Right = processed for OCR. If you don't see an image, the file may not be loading—see the debug log below.</p>
+<input type="file" id="file" accept="image/*">
+<div class="row" style="margin-top:12px">
+  <figure>
+    <figcaption>Original</figcaption>
+    <img id="preview" alt="preview" />
+  </figure>
+  <figure>
+    <figcaption>Processed (what OCR sees)</figcaption>
+    <canvas id="processed"></canvas>
+  </figure>
+</div>
+
+<h3>OCR Result</h3>
+<pre id="out">—</pre>
+
+<h3>Debug Log</h3>
+<pre id="log"></pre>
+
+<script>
+const log = (...args)=>{ const el=document.getElementById('log'); el.textContent += args.join(' ') + "\n"; console.log(...args); };
+
+function rgb2hsv(r,g,b){
+  r/=255; g/=255; b/=255;
+  const max=Math.max(r,g,b), min=Math.min(r,g,b), d=max-min;
+  let h=0, s=max===0?0:d/max, v=max;
+  if(d!==0){
+    switch(max){
+      case r: h=((g-b)/d)%6; break;
+      case g: h=(b-r)/d+2; break;
+      case b: h=(r-g)/d+4; break;
+    }
+    h*=60; if(h<0) h+=360;
+  }
+  return {h, s:s*100, v:v*100};
+}
+
+// Optionally crop to bottom 240px
+function optionalCropBottom(img){
+  // change this to 0 to disable cropping
+  const cropHeight = 0; // 240
+  const c = document.createElement('canvas');
+  const w = img.naturalWidth, h = img.naturalHeight;
+  let sx=0, sy=0, sw=w, sh=h;
+  if(cropHeight>0 && cropHeight<h){
+    sy = h - cropHeight; sh = cropHeight;
+  }
+  c.width = sw; c.height = sh;
+  const ctx = c.getContext('2d');
+  ctx.imageSmoothingEnabled = true;
+  ctx.drawImage(img, sx, sy, sw, sh, 0, 0, sw, sh);
+  return c;
+}
+
+function preprocessTiles(canvasIn){
+  const w = canvasIn.width, h = canvasIn.height;
+  const src = document.createElement('canvas');
+  src.width = w; src.height = h;
+  const sctx = src.getContext('2d');
+  sctx.drawImage(canvasIn, 0, 0);
+
+  const imageData = sctx.getImageData(0,0,w,h);
+  const data = imageData.data;
+
+  // 1) keep only tile yellow
+  const H_MIN=40, H_MAX=70, S_MIN=35, V_MIN=60;
+  for(let i=0;i<data.length;i+=4){
+    const {h, s, v} = rgb2hsv(data[i], data[i+1], data[i+2]);
+    const isYellow = (h>=H_MIN && h<=H_MAX && s>=S_MIN && v>=V_MIN);
+    if(!isYellow){
+      data[i] = 255; data[i+1] = 255; data[i+2] = 255;
+    }
+  }
+  sctx.putImageData(imageData,0,0);
+
+  // 2) keep only dark glyphs
+  const masked = sctx.getImageData(0,0,w,h);
+  const md = masked.data;
+  for(let i=0;i<md.length;i+=4){
+    const lum = 0.2126*md[i] + 0.7152*md[i+1] + 0.0722*md[i+2];
+    const isDark = lum < 80;
+    md[i] = isDark ? 0 : 255;
+    md[i+1] = isDark ? 0 : 255;
+    md[i+2] = isDark ? 0 : 255;
+  }
+  sctx.putImageData(masked,0,0);
+
+  return src;
+}
+
+async function runOCR(canvas){
+  const worker = await Tesseract.createWorker('eng', 1);
+  await worker.setParameters({
+    tessedit_char_whitelist: 'ABCDEFGHIJKLMNOPQRSTUVWXYZ',
+    preserve_interword_spaces: '1',
+    tessedit_pageseg_mode: 7,
+    user_defined_dpi: '300'
+  });
+  const { data: { text } } = await worker.recognize(canvas);
+  await worker.terminate();
+  return text.trim();
+}
+
+function drawToProcessed(processedCanvas, srcCanvas){
+  processedCanvas.width = srcCanvas.width;
+  processedCanvas.height = srcCanvas.height;
+  const pctx = processedCanvas.getContext('2d');
+  pctx.imageSmoothingEnabled = false;
+  pctx.drawImage(srcCanvas, 0, 0);
+}
+
+document.getElementById('file').addEventListener('change', (e)=>{
+  const file = e.target.files && e.target.files[0];
+  if(!file){ log('No file selected'); return; }
+
+  const reader = new FileReader();
+  reader.onerror = (err)=> log('FileReader error:', err);
+  reader.onload = async () => {
+    const dataURL = reader.result;
+    const img = new Image();
+    img.onload = async () => {
+      log('Image loaded:', img.naturalWidth+'x'+img.naturalHeight);
+      // show original
+      const preview = document.getElementById('preview');
+      preview.src = dataURL;
+      // create a canvas copy (so downstream always has canvas)
+      const cropCanvas = optionalCropBottom(img);
+      // upscale a little to help OCR
+      const up = document.createElement('canvas');
+      up.width = cropCanvas.width * 2;
+      up.height = cropCanvas.height * 2;
+      const uctx = up.getContext('2d');
+      uctx.imageSmoothingEnabled = true;
+      uctx.drawImage(cropCanvas, 0, 0, up.width, up.height);
+
+      const processed = preprocessTiles(up);
+      drawToProcessed(document.getElementById('processed'), processed);
+
+      try{
+        document.getElementById('out').textContent = 'Working…';
+        const text = await runOCR(processed);
+        document.getElementById('out').textContent = text || '(no text)';
+        log('OCR done:', text);
+      }catch(err){
+        document.getElementById('out').textContent = 'OCR error (see log)';
+        log('OCR error:', err);
+      }
+    };
+    img.onerror = (err)=> log('Image load error:', err);
+    img.src = dataURL; // FileReader is iOS-safe
+  };
+  reader.readAsDataURL(file);
+});
+</script>
+</body>
+</html>
